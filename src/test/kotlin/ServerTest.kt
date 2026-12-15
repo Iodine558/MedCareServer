@@ -1,5 +1,7 @@
 package com.example
 
+import com.auth0.jwt.JWT
+import com.auth0.jwt.algorithms.Algorithm
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -38,6 +40,34 @@ class ServerTest {
     }
 
     @Test
+    fun `result endpoints reject unauthorized roles before querying`() = testApplication {
+        environment {
+            config = MapApplicationConfig(
+                "database.jdbcUrl" to "jdbc:sqlserver://localhost\\SQLEXPRESS;databaseName=MedCare",
+                "database.driver" to "com.microsoft.sqlserver.jdbc.SQLServerDriver",
+                "jwt.issuer" to "medcare-server",
+                "jwt.audience" to "medcare-android",
+                "jwt.realm" to "MedCare API",
+                "jwt.secret" to "result-authorization-test-secret"
+            )
+        }
+        application { rootModule() }
+        val token = JWT.create()
+            .withIssuer("medcare-server")
+            .withAudience("medcare-android")
+            .withClaim("account_id", 1L)
+            .withClaim("role", "OTHER")
+            .sign(Algorithm.HMAC256("result-authorization-test-secret"))
+        for (endpoint in listOf("lab-orders", "results")) {
+            val path = "/patients/1/$endpoint"
+            assertEquals(HttpStatusCode.Unauthorized, client.get(path).status)
+            assertEquals(HttpStatusCode.Forbidden, client.get(path) {
+                header("Authorization", "Bearer $token")
+            }.status)
+        }
+    }
+
+    @Test
     fun `postgres demo supports login booking and check in`() {
         val url = System.getenv("MEDCARE_TEST_POSTGRES_URL")
         val user = System.getenv("MEDCARE_TEST_POSTGRES_USER")
@@ -70,6 +100,32 @@ class ServerTest {
 
             val patientToken = login("patient.demo")
             val doctorToken = login("doctor.demo")
+            val accountId = JWT.decode(patientToken).getClaim("account_id").asLong()
+            val patientResponse = client.get("/patients/by-account/$accountId") {
+                header("Authorization", "Bearer $patientToken")
+            }
+            assertEquals(HttpStatusCode.OK, patientResponse.status)
+            val patientId = Json.parseToJsonElement(patientResponse.bodyAsText()).jsonObject["data"]!!
+                .jsonObject["id"]!!.jsonPrimitive.content
+            val otherPatientToken = JWT.create()
+                .withIssuer("medcare-server")
+                .withAudience("medcare-android")
+                .withClaim("account_id", -1L)
+                .withClaim("role", "PATIENT")
+                .sign(Algorithm.HMAC256("postgres-integration-test-secret"))
+            for (endpoint in listOf("lab-orders", "results")) {
+                val path = "/patients/$patientId/$endpoint"
+                assertEquals(HttpStatusCode.Unauthorized, client.get(path).status)
+                assertEquals(HttpStatusCode.OK, client.get(path) {
+                    header("Authorization", "Bearer $patientToken")
+                }.status)
+                assertEquals(HttpStatusCode.Forbidden, client.get(path) {
+                    header("Authorization", "Bearer $otherPatientToken")
+                }.status)
+                assertEquals(HttpStatusCode.OK, client.get(path) {
+                    header("Authorization", "Bearer $doctorToken")
+                }.status)
+            }
             val booking = client.post("/appointments") {
                 header("Authorization", "Bearer $patientToken")
                 contentType(ContentType.Application.Json)
