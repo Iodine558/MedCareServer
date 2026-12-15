@@ -442,11 +442,36 @@ private fun Connection.generatedId(sql: String, bind: (java.sql.PreparedStatemen
 
 fun Application.configureRouting(
     database: Database,
-    aiChatService: AiChatService = AiChatService()
+    aiChatService: AiChatService = AiChatService(),
+    notifications: NotificationService = NotificationService(database, environment.log)
 ) {
     routing {
         get("/") { call.respond(mapOf("service" to "MedCare API", "status" to "ok")) }
         authenticate("auth-jwt") {
+            put("/notification-device") {
+                if (!call.requireRole("PATIENT")) return@put
+                if (!notifications.enabled) {
+                    call.respond(HttpStatusCode.ServiceUnavailable, ApiError("Push notifications are not configured"))
+                    return@put
+                }
+                val request = call.receive<NotificationDeviceRequest>()
+                if (request.token.isBlank() || request.token.length > 1024) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid device token"))
+                    return@put
+                }
+                notifications.registerDevice(call.accountId(), request.token)
+                call.respond(mapOf("success" to true))
+            }
+            delete("/notification-device") {
+                if (!call.requireRole("PATIENT")) return@delete
+                if (!notifications.enabled) {
+                    call.respond(HttpStatusCode.ServiceUnavailable, ApiError("Push notifications are not configured"))
+                    return@delete
+                }
+                val request = call.receive<NotificationDeviceRequest>()
+                notifications.unregisterDevice(call.accountId(), request.token)
+                call.respond(mapOf("success" to true))
+            }
             post("/ai/chat") {
                 if (!call.requireRole("PATIENT")) return@post
                 val request = call.receive<AiChatRequest>()
@@ -882,6 +907,9 @@ fun Application.configureRouting(
                                 s.setTimestamp(10, if (request.status.uppercase() == "COMPLETED") now else null)
                                 s.setTimestamp(11, now)
                             }
+                            if (request.status.equals("COMPLETED", ignoreCase = true)) {
+                                notifications.enqueueConsultationResult(connection, patientId, id)
+                            }
                             connection.prepareStatement(
                                 """
                                 SELECT * FROM dbo.encounters WHERE id = ?
@@ -1163,37 +1191,68 @@ fun Application.configureRouting(
                 post("/accounts") {
                     if (!call.requireRole("ADMIN")) return@post
                     val request = call.receive<AccountRequest>()
-                    val data = database.transaction { connection ->
+                    val username = request.username.trim()
+                    val identifier = request.identifier.trim()
+                    val roleCode = request.role.trim().uppercase()
+                    if (username.isBlank() || identifier.isBlank() || request.displayName.isBlank()) {
+                        call.respond(HttpStatusCode.BadRequest, ApiError("Vui lòng nhập đầy đủ họ tên, tên đăng nhập và mã định danh."))
+                        return@post
+                    }
+                    if (request.password.length < 8) {
+                        call.respond(HttpStatusCode.BadRequest, ApiError("Mật khẩu phải có ít nhất 8 ký tự."))
+                        return@post
+                    }
+                    if (roleCode !in setOf("PATIENT", "DOCTOR", "ADMIN")) {
+                        call.respond(HttpStatusCode.BadRequest, ApiError("Vai trò tài khoản không hợp lệ."))
+                        return@post
+                    }
+                    if (roleCode == "DOCTOR" && (request.profileCode.isNullOrBlank() || request.specialty.isNullOrBlank())) {
+                        call.respond(HttpStatusCode.BadRequest, ApiError("Tài khoản bác sĩ cần có mã hành nghề và chuyên khoa."))
+                        return@post
+                    }
+                    val duplicate = database.query { connection ->
+                        connection.prepareStatement(
+                            "SELECT 1 FROM dbo.accounts WHERE LOWER(username)=LOWER(?) OR LOWER(identifier)=LOWER(?)"
+                        ).use { s ->
+                            s.setString(1, username); s.setString(2, identifier)
+                            s.executeQuery().use { r -> r.next() }
+                        }
+                    }
+                    if (duplicate) {
+                        call.respond(HttpStatusCode.Conflict, ApiError("Tên đăng nhập hoặc mã định danh đã tồn tại."))
+                        return@post
+                    }
+                    val newAccountId = database.transaction { connection ->
                         val roleId = connection.prepareStatement("SELECT id FROM dbo.roles WHERE code=?").use { s ->
-                            s.setString(1, request.role.uppercase()); s.executeQuery().use { r -> if (r.next()) r.getLong(1) else error("Invalid role") }
+                            s.setString(1, roleCode); s.executeQuery().use { r -> if (r.next()) r.getLong(1) else error("Invalid role") }
                         }
                         val accountId = connection.generatedId(
                             """
                             INSERT INTO dbo.accounts(role_id, username, identifier, password_hash, active)
-                            VALUES (?, ?, ?, ?, 1)
+                            VALUES (?, ?, ?, ?, ?)
                             """.trimIndent()
                         ) { s ->
-                            s.setLong(1, roleId); s.setString(2, request.username); s.setString(3, request.identifier)
-                            s.setString(4, sha256(request.password))
+                            s.setLong(1, roleId); s.setString(2, username); s.setString(3, identifier)
+                            s.setString(4, sha256(request.password)); s.setBoolean(5, true)
                         }
-                        if (request.role.uppercase() == "PATIENT") {
+                        if (roleCode == "PATIENT") {
                             connection.prepareStatement(
                                 "INSERT INTO dbo.patients(account_id, medical_record_code, full_name) VALUES (?, ?, ?)"
                             ).use { s ->
-                                s.setLong(1, accountId); s.setString(2, request.profileCode ?: "MR-${request.identifier}")
-                                s.setString(3, request.displayName); s.executeUpdate()
+                                s.setLong(1, accountId); s.setString(2, request.profileCode?.takeIf { it.isNotBlank() } ?: "MR-$identifier")
+                                s.setString(3, request.displayName.trim()); s.executeUpdate()
                             }
-                        } else if (request.role.uppercase() == "DOCTOR") {
+                        } else if (roleCode == "DOCTOR") {
                             connection.prepareStatement(
                                 "INSERT INTO dbo.doctors(account_id, license_code, full_name, specialty) VALUES (?, ?, ?, ?)"
                             ).use { s ->
-                                s.setLong(1, accountId); s.setString(2, request.profileCode)
-                                s.setString(3, request.displayName); s.setString(4, request.specialty); s.executeUpdate()
+                                s.setLong(1, accountId); s.setString(2, request.profileCode!!.trim())
+                                s.setString(3, request.displayName.trim()); s.setString(4, request.specialty!!.trim()); s.executeUpdate()
                             }
                         }
-                        account(database, accountId)
+                        accountId
                     }
-                    call.respond(HttpStatusCode.Created, mapOf("data" to data))
+                    call.respond(HttpStatusCode.Created, mapOf("data" to account(database, newAccountId)))
                 }
                 post("/accounts/{targetAccountId}/status") {
                     if (!call.requireRole("ADMIN")) return@post
@@ -1201,7 +1260,7 @@ fun Application.configureRouting(
                     val request = call.receive<StatusRequest>()
                     database.query { connection ->
                         connection.prepareStatement("UPDATE dbo.accounts SET active=? WHERE id=?").use { s ->
-                            s.setInt(1, if (request.active) 1 else 0); s.setLong(2, id); s.executeUpdate()
+                            s.setBoolean(1, request.active); s.setLong(2, id); s.executeUpdate()
                         }
                     }
                     call.respond(mapOf("data" to mapOf("active" to request.active)))

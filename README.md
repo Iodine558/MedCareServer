@@ -59,6 +59,29 @@ the script, set `MEDCARE_TEST_POSTGRES_URL`, `MEDCARE_TEST_POSTGRES_USER`, and
 `MEDCARE_TEST_POSTGRES_PASSWORD`, and run `./gradlew test`. These tests create
 data in that database and are skipped when the variables are not set.
 
+## Consultation-result push notifications
+
+Before enabling FCM, apply `database/notifications-postgresql.sql` to the
+existing PostgreSQL database. This additive migration does not seed data.
+Grant the backend's database user access to the new tables. Configure
+application-default Google credentials for a service account with permission
+to send Firebase Cloud Messaging messages for the Android app's Firebase
+project, and set `MEDCARE_FCM_ENABLED=true`. For a service-account JSON file,
+set `GOOGLE_APPLICATION_CREDENTIALS` to its private server-side path; never
+commit or include that file in the Android app. Restart the server after
+configuration. If FCM is disabled, registration returns 503 and completed
+consultations are saved normally without queuing notifications.
+
+An authenticated patient registers each device. Completed consultation
+creation queues a generic data-only message for each registered device in the
+same database transaction. A background worker retries pending messages;
+unregistered FCM tokens are removed. A patient must have registered a device
+before the result is created. The push contains only an account ID and event
+ID, not diagnosis or other clinical details. Delivery can be delayed by FCM,
+the hosting service sleeping, or device notification settings. The Android app
+filters messages by the last account that enabled notifications and clears
+that account on explicit sign-out.
+
 ## AI assistant
 
 The authenticated patient endpoint `POST /ai/chat` forwards up to 20 recent
