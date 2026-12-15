@@ -62,7 +62,10 @@ data class AppointmentDto(
     @SerialName("room_name") val roomName: String? = null,
     @SerialName("checked_in_at") val checkedInAt: String? = null,
     @SerialName("checkin_qr_token") val checkinQrToken: String? = null,
-    @SerialName("checkin_qr_expires_at") val checkinQrExpiresAt: String? = null
+    @SerialName("checkin_qr_expires_at") val checkinQrExpiresAt: String? = null,
+    @SerialName("patient_name") val patientName: String? = null,
+    @SerialName("doctor_name") val doctorName: String? = null,
+    @SerialName("doctor_specialty") val doctorSpecialty: String? = null
 )
 
 @Serializable
@@ -875,7 +878,7 @@ fun Application.configureRouting(
                 route("/{patientId}/appointments") {
                     get {
                         val patientId = call.parameters["patientId"]!!.toLong()
-                        call.respond(mapOf("items" to appointments(database, patientId, null)))
+                        call.respond(mapOf("items" to patientAppointments(database, patientId)))
                     }
                 }
                 route("/{patientId}/encounters") {
@@ -999,7 +1002,7 @@ fun Application.configureRouting(
             }
             get("/patients/{patientId}/appointments") {
                 val patientId = call.parameters["patientId"]!!.toLong()
-                call.respond(mapOf("items" to appointments(database, patientId, null)))
+                call.respond(mapOf("items" to patientAppointments(database, patientId)))
             }
             post("/appointments") {
                 if (!call.requireRole("PATIENT")) return@post
@@ -1331,6 +1334,33 @@ private fun appointments(database: Database, patientId: Long, doctorId: Long?): 
     else "SELECT * FROM dbo.appointments WHERE doctor_id=? ORDER BY appointment_time DESC"
     c.prepareStatement(sql).use { s ->
         s.setLong(1, doctorId ?: patientId); s.executeQuery().use { r -> buildList { while (r.next()) add(r.appointment()) } }
+    }
+}
+
+private fun patientAppointments(database: Database, patientId: Long): List<AppointmentDto> = database.query { c ->
+    c.prepareStatement(
+        """
+        SELECT a.*, p.full_name AS patient_name, d.full_name AS doctor_name, d.specialty AS doctor_specialty
+        FROM dbo.appointments a
+        JOIN dbo.patients p ON p.id=a.patient_id
+        JOIN dbo.doctors d ON d.id=a.doctor_id
+        WHERE a.patient_id=? ORDER BY a.appointment_time DESC
+        """.trimIndent()
+    ).use { s ->
+        s.setLong(1, patientId)
+        s.executeQuery().use { r ->
+            buildList {
+                while (r.next()) {
+                    add(
+                        r.appointment().copy(
+                            patientName = r.getString("patient_name"),
+                            doctorName = r.getString("doctor_name"),
+                            doctorSpecialty = r.optionalString("doctor_specialty")
+                        )
+                    )
+                }
+            }
+        }
     }
 }
 

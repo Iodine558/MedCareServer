@@ -24,6 +24,28 @@ import kotlin.test.*
 class ServerTest {
 
     @Test
+    fun `patient appointment payload retains flat fields and includes doctor details`() {
+        val appointment = AppointmentDto(
+            id = 42,
+            code = "APT-TEST-042",
+            patientId = 1,
+            doctorId = 2,
+            time = "2026-12-15T10:00:00",
+            status = "CHO_KHAM",
+            patientName = "Test patient",
+            doctorName = "Test doctor",
+            doctorSpecialty = "Test specialty"
+        )
+
+        val item = Json.parseToJsonElement(Json.encodeToString(appointment)).jsonObject
+
+        assertEquals("42", item["id"]!!.jsonPrimitive.content)
+        assertEquals("2", item["doctor_id"]!!.jsonPrimitive.content)
+        assertEquals("Test doctor", item["doctor_name"]!!.jsonPrimitive.content)
+        assertEquals("Test specialty", item["doctor_specialty"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun `doctor patient overview payload serializes nested typed collections`() {
         val overview = DoctorPatientOverviewDto(
             patient = PatientDto(
@@ -184,6 +206,24 @@ class ServerTest {
             assertEquals(HttpStatusCode.Created, booking.status)
             val appointmentId = Json.parseToJsonElement(booking.bodyAsText()).jsonObject["data"]!!
                 .jsonObject["id"]!!.jsonPrimitive.content
+            val patientAppointments = client.get("/patients/$patientId/appointments") {
+                header("Authorization", "Bearer $patientToken")
+            }
+            assertEquals(HttpStatusCode.OK, patientAppointments.status)
+            val appointmentDetails = Json.parseToJsonElement(patientAppointments.bodyAsText())
+                .jsonObject["items"]!!.jsonArray
+                .map { it.jsonObject }
+                .first { it["id"]!!.jsonPrimitive.content == appointmentId }
+            assertEquals("1", appointmentDetails["doctor_id"]!!.jsonPrimitive.content)
+            val doctors = client.get("/doctors") {
+                header("Authorization", "Bearer $patientToken")
+            }
+            assertEquals(HttpStatusCode.OK, doctors.status)
+            val doctor = Json.parseToJsonElement(doctors.bodyAsText())
+                .jsonObject["items"]!!.jsonArray
+                .map { it.jsonObject }
+                .first { it["id"]!!.jsonPrimitive.content == "1" }
+            assertEquals(doctor["full_name"]!!.jsonPrimitive.content, appointmentDetails["doctor_name"]!!.jsonPrimitive.content)
             val checkIn = client.put("/appointments/$appointmentId/status") {
                 header("Authorization", "Bearer $doctorToken")
                 contentType(ContentType.Application.Json)
