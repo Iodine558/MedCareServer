@@ -1233,7 +1233,7 @@ fun Application.configureRouting(
                             """.trimIndent()
                         ) { s ->
                             s.setLong(1, roleId); s.setString(2, username); s.setString(3, identifier)
-                            s.setString(4, sha256(request.password)); s.setBoolean(5, true)
+                            s.setString(4, sha256(request.password)); s.setInt(5, 1)
                         }
                         if (roleCode == "PATIENT") {
                             connection.prepareStatement(
@@ -1260,7 +1260,7 @@ fun Application.configureRouting(
                     val request = call.receive<StatusRequest>()
                     database.query { connection ->
                         connection.prepareStatement("UPDATE dbo.accounts SET active=? WHERE id=?").use { s ->
-                            s.setBoolean(1, request.active); s.setLong(2, id); s.executeUpdate()
+                            s.setInt(1, if (request.active) 1 else 0); s.setLong(2, id); s.executeUpdate()
                         }
                     }
                     call.respond(mapOf("data" to mapOf("active" to request.active)))
