@@ -58,3 +58,19 @@ For PostgreSQL integration tests, seed a disposable PostgreSQL database with
 the script, set `MEDCARE_TEST_POSTGRES_URL`, `MEDCARE_TEST_POSTGRES_USER`, and
 `MEDCARE_TEST_POSTGRES_PASSWORD`, and run `./gradlew test`. These tests create
 data in that database and are skipped when the variables are not set.
+
+## AI assistant
+
+The authenticated patient endpoint `POST /ai/chat` forwards up to 20 recent
+chat turns to an OpenAI-compatible chat-completions API. Configure the backend
+environment with:
+
+- `MEDCARE_AI_API_KEY`: provider API key.
+- `MEDCARE_AI_MODEL`: model name enabled for that key.
+- `MEDCARE_AI_API_URL`: optional full chat-completions URL; defaults to
+  `https://api.openai.com/v1/chat/completions`.
+
+Keep the API key only in the backend's secret environment configuration. Chat
+messages are sent to the configured provider and are not saved to MedCare's
+database. The assistant is for general health information, not diagnosis or
+treatment.

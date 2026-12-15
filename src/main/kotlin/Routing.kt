@@ -24,6 +24,7 @@ import java.sql.Statement
 import java.sql.Timestamp
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.net.HttpURLConnection
 import java.util.UUID
 
 @Serializable
@@ -431,10 +432,51 @@ private fun Connection.generatedId(sql: String, bind: (java.sql.PreparedStatemen
     }
 }
 
-fun Application.configureRouting(database: Database) {
+fun Application.configureRouting(
+    database: Database,
+    aiChatService: AiChatService = AiChatService()
+) {
     routing {
         get("/") { call.respond(mapOf("service" to "MedCare API", "status" to "ok")) }
         authenticate("auth-jwt") {
+            post("/ai/chat") {
+                if (!call.requireRole("PATIENT")) return@post
+                val request = call.receive<AiChatRequest>()
+                val messages = request.messages
+                if (
+                    messages.isEmpty() ||
+                    messages.size > 20 ||
+                    messages.any {
+                        it.role !in setOf("user", "assistant") ||
+                            it.content.isBlank() ||
+                            it.content.length > 4000
+                    }
+                ) {
+                    call.respond(
+                        HttpStatusCode.BadRequest,
+                        ApiError("Chat history must contain 1 to 20 valid messages.")
+                    )
+                    return@post
+                }
+
+                try {
+                    val reply = aiChatService.reply(messages)
+                    call.respond(mapOf("data" to mapOf("reply" to reply)))
+                } catch (_: AiChatConfigurationException) {
+                    call.respond(
+                        HttpStatusCode.ServiceUnavailable,
+                        ApiError("AI assistant is not configured on the server.")
+                    )
+                } catch (e: AiChatProviderException) {
+                    val status = when (e.statusCode) {
+                        HttpURLConnection.HTTP_GATEWAY_TIMEOUT -> HttpStatusCode.GatewayTimeout
+                        429, HttpURLConnection.HTTP_UNAVAILABLE -> HttpStatusCode.ServiceUnavailable
+                        else -> HttpStatusCode.BadGateway
+                    }
+                    call.respond(status, ApiError("AI assistant is temporarily unavailable. Please try again."))
+                }
+            }
+
             route("/accounts/{accountId}") {
                 get {
                     val id = call.parameters["accountId"]!!.toLong()
