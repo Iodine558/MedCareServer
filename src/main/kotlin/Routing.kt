@@ -18,6 +18,8 @@ import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.sql.Connection
 import java.sql.ResultSet
 import java.sql.Statement
@@ -249,6 +251,18 @@ data class EncounterRequest(
 )
 
 @Serializable
+data class EncounterVitalsRequest(
+    @SerialName("bp_systolic") val bpSystolic: Int? = null,
+    @SerialName("bp_diastolic") val bpDiastolic: Int? = null,
+    val pulse: Int? = null,
+    val temperature: Double? = null,
+    @SerialName("blood_glucose") val bloodGlucose: Double? = null,
+    val weight: Double? = null,
+    val height: Double? = null,
+    val spo2: Int? = null
+)
+
+@Serializable
 data class PrescriptionRequest(
     val medicine: String,
     val dosage: String? = null,
@@ -451,6 +465,70 @@ fun Application.configureRouting(
     routing {
         get("/") { call.respond(mapOf("service" to "MedCare API", "status" to "ok")) }
         authenticate("auth-jwt") {
+            put("/encounters/{encounterId}/vitals") {
+                if (!call.requireRole("DOCTOR", "ADMIN")) return@put
+                val encounterId = call.parameters["encounterId"]?.toLongOrNull()
+                if (encounterId == null) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid encounter id"))
+                    return@put
+                }
+                val request = call.receive<EncounterVitalsRequest>()
+                val hasVitals = listOf(
+                    request.bpSystolic,
+                    request.bpDiastolic,
+                    request.pulse,
+                    request.temperature,
+                    request.bloodGlucose,
+                    request.weight,
+                    request.height,
+                    request.spo2
+                ).any { it != null }
+                val validVitals = hasVitals &&
+                    (request.bpSystolic == null) == (request.bpDiastolic == null) &&
+                    (request.bpSystolic == null || request.bpSystolic in 40..300) &&
+                    (request.bpDiastolic == null || request.bpDiastolic in 20..200) &&
+                    (request.bpSystolic == null || request.bpDiastolic!! < request.bpSystolic) &&
+                    (request.pulse == null || request.pulse in 20..250) &&
+                    (request.temperature == null || request.temperature in 25.0..45.0) &&
+                    (request.bloodGlucose == null || request.bloodGlucose in 1.0..50.0) &&
+                    (request.weight == null || request.weight in 0.2..500.0) &&
+                    (request.height == null || request.height in 20.0..250.0) &&
+                    (request.spo2 == null || request.spo2 in 50..100)
+                if (!validVitals) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid vital sign values"))
+                    return@put
+                }
+
+                val doctorId = if (call.role() == "DOCTOR") {
+                    database.query { connection -> doctorIdForAccount(connection, call.accountId()) }
+                } else {
+                    null
+                }
+                if (call.role() == "DOCTOR" && doctorId == null) {
+                    call.respond(HttpStatusCode.Forbidden, ApiError("Doctor profile not found"))
+                    return@put
+                }
+                val updated = database.query { connection ->
+                    val sql = if (doctorId == null) {
+                        "UPDATE dbo.encounters SET vital_signs = ?, updated_at = ? WHERE id = ?"
+                    } else {
+                        "UPDATE dbo.encounters SET vital_signs = ?, updated_at = ? WHERE id = ? AND doctor_id = ?"
+                    }
+                    connection.prepareStatement(sql).use { statement ->
+                        statement.setString(1, Json.encodeToString(request))
+                        statement.setTimestamp(2, Timestamp.valueOf(LocalDateTime.now()))
+                        statement.setLong(3, encounterId)
+                        if (doctorId != null) statement.setLong(4, doctorId)
+                        statement.executeUpdate() > 0
+                    }
+                }
+                if (!updated) {
+                    call.respond(HttpStatusCode.NotFound, ApiError("Encounter not found"))
+                } else {
+                    call.respond(mapOf("success" to true))
+                }
+            }
+
             put("/notification-device") {
                 if (!call.requireRole("PATIENT")) return@put
                 if (!notifications.enabled) {
