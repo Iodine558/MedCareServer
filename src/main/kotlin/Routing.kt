@@ -116,6 +116,14 @@ data class AllergyDto(
 )
 
 @Serializable
+data class DoctorPatientOverviewDto(
+    val patient: PatientDto,
+    val allergies: List<AllergyDto>,
+    @SerialName("latest_appointment") val latestAppointment: AppointmentDto?,
+    @SerialName("latest_encounter") val latestEncounter: EncounterDto?
+)
+
+@Serializable
 data class LabResultDto(
     val id: Long,
     @SerialName("result_code") val code: String,
@@ -1107,12 +1115,12 @@ fun Application.configureRouting(
                         s.executeQuery().use { r -> buildList { while (r.next()) add(r.patient()) } }
                     }
                 }
-                val data = patients.map { p ->
-                    mapOf(
-                        "patient" to p,
-                        "allergies" to allergies(database, p.id),
-                        "latest_appointment" to appointments(database, p.id, null).firstOrNull(),
-                        "latest_encounter" to encounters(database, p.id).firstOrNull()
+                val data = patients.map { patient ->
+                    DoctorPatientOverviewDto(
+                        patient = patient,
+                        allergies = allergies(database, patient.id),
+                        latestAppointment = appointments(database, patient.id, null).firstOrNull(),
+                        latestEncounter = encounters(database, patient.id).firstOrNull()
                     )
                 }
                 call.respond(mapOf("items" to data))

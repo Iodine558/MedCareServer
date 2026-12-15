@@ -11,13 +11,50 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.config.MapApplicationConfig
 import io.ktor.server.testing.testApplication
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assume.assumeTrue
 import kotlin.test.*
 
 class ServerTest {
+
+    @Test
+    fun `doctor patient overview payload serializes nested typed collections`() {
+        val overview = DoctorPatientOverviewDto(
+            patient = PatientDto(
+                id = 1,
+                medicalRecordCode = "MR-TEST-001",
+                fullName = "Test patient"
+            ),
+            allergies = listOf(
+                AllergyDto(id = 1, patientId = 1, substance = "Test", severity = "Low")
+            ),
+            latestAppointment = AppointmentDto(
+                id = 1,
+                code = "APT-TEST-001",
+                patientId = 1,
+                doctorId = 2,
+                time = "2026-12-15T10:00:00",
+                status = "CHO_KHAM"
+            ),
+            latestEncounter = EncounterDto(
+                id = 1,
+                code = "ENC-TEST-001",
+                patientId = 1,
+                doctorId = 2,
+                time = "2026-12-15T10:00:00",
+                status = "COMPLETED"
+            )
+        )
+
+        val encoded = Json.encodeToString(mapOf("items" to listOf(overview)))
+
+        assertTrue(encoded.contains("\"latest_appointment\""))
+        assertTrue(encoded.contains("\"latest_encounter\""))
+    }
 
     @Test
     fun `test root endpoint`() = testApplication {
@@ -70,6 +107,19 @@ class ServerTest {
 
             val patientToken = login("patient.demo")
             val doctorToken = login("doctor.demo")
+            val overviews = client.get("/doctors/patients/overviews") {
+                header("Authorization", "Bearer $doctorToken")
+            }
+            assertEquals(HttpStatusCode.OK, overviews.status)
+            assertTrue(
+                Json.parseToJsonElement(overviews.bodyAsText())
+                    .jsonObject["items"]!!.jsonArray.isNotEmpty()
+            )
+            val doctorAppointments = client.get("/doctors/appointments") {
+                header("Authorization", "Bearer $doctorToken")
+            }
+            assertEquals(HttpStatusCode.OK, doctorAppointments.status)
+
             val booking = client.post("/appointments") {
                 header("Authorization", "Bearer $patientToken")
                 contentType(ContentType.Application.Json)
