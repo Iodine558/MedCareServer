@@ -892,10 +892,12 @@ fun Application.configureRouting(
                 }
                 get("/{patientId}/results") {
                     val patientId = call.parameters["patientId"]!!.toLong()
+                    if (!call.requirePatientAccess(database, patientId)) return@get
                     call.respond(mapOf("items" to results(database, patientId)))
                 }
                 get("/{patientId}/lab-orders") {
                     val patientId = call.parameters["patientId"]!!.toLong()
+                    if (!call.requirePatientAccess(database, patientId)) return@get
                     call.respond(mapOf("items" to labOrders(database, patientId)))
                 }
                 post("/{patientId}/orders") {
