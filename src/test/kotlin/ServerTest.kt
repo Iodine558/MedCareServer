@@ -198,10 +198,18 @@ class ServerTest {
                     header("Authorization", "Bearer $doctorToken")
                 }.status)
             }
+            val slotTime = java.time.LocalDate.now().plusDays(1000 + (System.currentTimeMillis() % 10000))
+                .atTime(10, 0)
+            val slot = client.post("/doctors/me/availability") {
+                header("Authorization", "Bearer $doctorToken")
+                contentType(ContentType.Application.Json)
+                setBody("""{"starts_at":"$slotTime","ends_at":"${slotTime.plusMinutes(30)}","capacity":1}""")
+            }
+            assertEquals(HttpStatusCode.Created, slot.status)
             val booking = client.post("/appointments") {
                 header("Authorization", "Bearer $patientToken")
                 contentType(ContentType.Application.Json)
-                setBody("""{"doctor_id":1,"appointment_time":"2027-01-15T10:00:00","reason":"Integration test"}""")
+                setBody("""{"doctor_id":1,"appointment_time":"$slotTime","reason":"Integration test"}""")
             }
             assertEquals(HttpStatusCode.Created, booking.status)
             val appointmentId = Json.parseToJsonElement(booking.bodyAsText()).jsonObject["data"]!!
