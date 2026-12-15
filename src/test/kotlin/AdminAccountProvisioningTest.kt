@@ -45,14 +45,14 @@ class AdminAccountProvisioningTest {
                         CREATE TABLE dbo.roles(id BIGSERIAL PRIMARY KEY, code VARCHAR(20) UNIQUE NOT NULL, name VARCHAR(100) NOT NULL);
                         CREATE TABLE dbo.accounts(id BIGSERIAL PRIMARY KEY, role_id BIGINT NOT NULL REFERENCES dbo.roles(id),
                             username VARCHAR(100) UNIQUE NOT NULL, identifier VARCHAR(100) UNIQUE NOT NULL,
-                            password_hash VARCHAR(128) NOT NULL, active BOOLEAN NOT NULL DEFAULT TRUE);
+                            password_hash VARCHAR(64) NOT NULL, active SMALLINT CHECK (active IN (0, 1)) NOT NULL DEFAULT 1);
                         CREATE TABLE dbo.patients(id BIGSERIAL PRIMARY KEY, account_id BIGINT REFERENCES dbo.accounts(id),
                             medical_record_code VARCHAR(50) NOT NULL, full_name VARCHAR(200) NOT NULL);
                         CREATE TABLE dbo.doctors(id BIGSERIAL PRIMARY KEY, account_id BIGINT REFERENCES dbo.accounts(id),
                             license_code VARCHAR(50) NOT NULL, full_name VARCHAR(200) NOT NULL, specialty VARCHAR(100) NOT NULL);
                         INSERT INTO dbo.roles(code, name) VALUES ('PATIENT','Bệnh nhân'),('DOCTOR','Bác sĩ'),('ADMIN','Quản trị');
                         INSERT INTO dbo.accounts(role_id, username, identifier, password_hash, active)
-                            VALUES (3, 'admin.test', 'QT-TEST', '${sha256("AdminPass123")}', TRUE);
+                            VALUES (3, 'admin.test', 'QT-TEST', '${sha256("AdminPass123")}', 1);
                         """.trimIndent()
                     )
                 }
