@@ -25,6 +25,9 @@ import java.sql.ResultSet
 import java.sql.Statement
 import java.sql.Timestamp
 import java.time.LocalDateTime
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeParseException
 import java.time.format.DateTimeFormatter
 import java.net.HttpURLConnection
 import java.util.UUID
@@ -239,7 +242,33 @@ data class AppointmentRequest(
 )
 
 @Serializable
+data class AvailabilityRequest(
+    @SerialName("starts_at") val startsAt: String,
+    @SerialName("ends_at") val endsAt: String,
+    val capacity: Int
+)
+
+@Serializable
+data class AvailabilityDto(
+    val id: Long,
+    @SerialName("doctor_id") val doctorId: Long,
+    @SerialName("starts_at") val startsAt: String,
+    @SerialName("ends_at") val endsAt: String,
+    val capacity: Int,
+    val remaining: Int
+)
+
+@Serializable
+data class AvailabilityResponse(
+    val items: List<AvailabilityDto>,
+    @SerialName("time_zone") val timeZone: String
+)
+
+@Serializable
 data class AppointmentStatusRequest(val status: String)
+
+@Serializable
+data class AppointmentCheckInRequest(@SerialName("qr_payload") val qrPayload: String)
 
 @Serializable
 data class EncounterRequest(
@@ -457,6 +486,56 @@ private fun Connection.generatedId(sql: String, bind: (java.sql.PreparedStatemen
     }
 }
 
+private fun Connection.lockCheckInQueue() {
+    when {
+        metaData.databaseProductName.contains("PostgreSQL", ignoreCase = true) ->
+            createStatement().use { it.execute("LOCK TABLE dbo.appointments IN SHARE ROW EXCLUSIVE MODE") }
+        metaData.databaseProductName.contains("Microsoft SQL Server", ignoreCase = true) ->
+            prepareCall("{? = call sp_getapplock(?, ?, ?, ?)}").use { statement ->
+                statement.registerOutParameter(1, java.sql.Types.INTEGER)
+                statement.setString(2, "medcare-checkin-queue")
+                statement.setString(3, "Exclusive")
+                statement.setString(4, "Transaction")
+                statement.setInt(5, 10_000)
+                statement.execute()
+                check(statement.getInt(1) >= 0) { "Could not lock check-in queue" }
+            }
+        else -> error("Check-in queue locking is not supported by this database")
+    }
+}
+
+private fun Connection.lockAvailability() {
+    when {
+        metaData.databaseProductName.contains("PostgreSQL", ignoreCase = true) -> {
+            createStatement().use { it.execute("LOCK TABLE dbo.doctor_availability_slots IN SHARE ROW EXCLUSIVE MODE") }
+            createStatement().use { it.execute("LOCK TABLE dbo.appointments IN SHARE ROW EXCLUSIVE MODE") }
+        }
+        metaData.databaseProductName.contains("Microsoft SQL Server", ignoreCase = true) ->
+            prepareCall("{? = call sp_getapplock(?, ?, ?, ?)}").use { statement ->
+                statement.registerOutParameter(1, java.sql.Types.INTEGER)
+                statement.setString(2, "medcare-availability")
+                statement.setString(3, "Exclusive")
+                statement.setString(4, "Transaction")
+                statement.setInt(5, 10_000)
+                statement.execute()
+                check(statement.getInt(1) >= 0) { "Could not lock availability" }
+            }
+        else -> error("Availability locking is not supported by this database")
+    }
+}
+
+private fun clinicZone(): ZoneId = ZoneId.of(System.getenv("MEDCARE_CLINIC_TIME_ZONE") ?: "Asia/Ho_Chi_Minh")
+private fun clinicNow(): LocalDateTime = LocalDateTime.now(clinicZone())
+
+private fun ResultSet.availability() = AvailabilityDto(
+    id = getLong("id"),
+    doctorId = getLong("doctor_id"),
+    startsAt = getTimestamp("starts_at").toLocalDateTime().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME),
+    endsAt = getTimestamp("ends_at").toLocalDateTime().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME),
+    capacity = getInt("capacity"),
+    remaining = (getInt("capacity") - getInt("booked")).coerceAtLeast(0)
+)
+
 fun Application.configureRouting(
     database: Database,
     aiChatService: AiChatService = AiChatService(),
@@ -594,6 +673,11 @@ fun Application.configureRouting(
             route("/accounts/{accountId}") {
                 get {
                     val id = call.parameters["accountId"]!!.toLong()
+                    if (!call.requireRole("PATIENT", "DOCTOR", "ADMIN")) return@get
+                    if (call.role() != "ADMIN" && call.accountId() != id) {
+                        call.respond(HttpStatusCode.Forbidden, ApiError("Cannot access another account"))
+                        return@get
+                    }
                     val data = database.query { connection ->
                         connection.prepareStatement(
                             """
@@ -639,6 +723,11 @@ fun Application.configureRouting(
                 }
                 get("/by-account/{accountId}") {
                     val id = call.parameters["accountId"]!!.toLong()
+                    if (!call.requireRole("PATIENT", "DOCTOR", "ADMIN")) return@get
+                    if (call.role() == "PATIENT" && call.accountId() != id) {
+                        call.respond(HttpStatusCode.Forbidden, ApiError("Cannot access another patient's profile"))
+                        return@get
+                    }
                     val data = database.query { connection ->
                         connection.prepareStatement("SELECT * FROM dbo.patients WHERE account_id = ?").use { s ->
                             s.setLong(1, id); s.executeQuery().use { r -> if (r.next()) r.patient() else null }
@@ -649,6 +738,7 @@ fun Application.configureRouting(
                 }
                 get("/{patientId}") {
                     val id = call.parameters["patientId"]!!.toLong()
+                    if (!call.requirePatientAccess(database, id)) return@get
                     val data = database.query { connection ->
                         connection.prepareStatement("SELECT * FROM dbo.patients WHERE id = ?").use { s ->
                             s.setLong(1, id); s.executeQuery().use { r -> if (r.next()) r.patient() else null }
@@ -658,8 +748,8 @@ fun Application.configureRouting(
                     else call.respond(mapOf("data" to data))
                 }
                 put("/{patientId}") {
-                    if (!call.requireRole("PATIENT", "DOCTOR", "ADMIN")) return@put
                     val id = call.parameters["patientId"]!!.toLong()
+                    if (!call.requirePatientAccess(database, id)) return@put
                     val request = call.receive<PatientUpdateRequest>()
                     database.query { connection ->
                         connection.prepareStatement(
@@ -956,12 +1046,14 @@ fun Application.configureRouting(
                 route("/{patientId}/appointments") {
                     get {
                         val patientId = call.parameters["patientId"]!!.toLong()
+                        if (!call.requirePatientAccess(database, patientId)) return@get
                         call.respond(mapOf("items" to patientAppointments(database, patientId)))
                     }
                 }
                 route("/{patientId}/encounters") {
                     get {
                         val patientId = call.parameters["patientId"]!!.toLong()
+                        if (!call.requirePatientAccess(database, patientId)) return@get
                         call.respond(mapOf("items" to encounters(database, patientId)))
                     }
                     post {
@@ -1041,6 +1133,7 @@ fun Application.configureRouting(
                 }
                 get("/{patientId}/prescriptions") {
                     val patientId = call.parameters["patientId"]!!.toLong()
+                    if (!call.requirePatientAccess(database, patientId)) return@get
                     call.respond(mapOf("items" to prescriptions(database, patientId)))
                 }
                 post("/{patientId}/prescriptions") {
@@ -1052,10 +1145,12 @@ fun Application.configureRouting(
                 }
                 get("/{patientId}/allergies") {
                     val patientId = call.parameters["patientId"]!!.toLong()
+                    if (!call.requirePatientAccess(database, patientId)) return@get
                     call.respond(mapOf("items" to allergies(database, patientId)))
                 }
                 get("/{patientId}/charges") {
                     val patientId = call.parameters["patientId"]!!.toLong()
+                    if (!call.requirePatientAccess(database, patientId)) return@get
                     call.respond(mapOf("items" to charges(database, patientId)))
                 }
             }
@@ -1078,18 +1173,184 @@ fun Application.configureRouting(
                 if (data == null) call.respond(HttpStatusCode.NotFound, ApiError("Doctor not found"))
                 else call.respond(mapOf("data" to data))
             }
-            get("/patients/{patientId}/appointments") {
-                val patientId = call.parameters["patientId"]!!.toLong()
-                call.respond(mapOf("items" to patientAppointments(database, patientId)))
+            get("/doctors/{doctorId}/availability") {
+                val doctorId = call.parameters["doctorId"]?.toLongOrNull()
+                val dateValue = call.request.queryParameters["date"]
+                val date = try {
+                    if (dateValue == null) null else LocalDate.parse(dateValue)
+                } catch (_: DateTimeParseException) {
+                    null
+                }
+                if (doctorId == null || doctorId <= 0 || date == null) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Valid doctor and date are required"))
+                    return@get
+                }
+                val data = database.query { connection ->
+                    connection.prepareStatement(
+                        """
+                        SELECT s.*, (SELECT COUNT(*) FROM dbo.appointments a
+                            WHERE a.doctor_id = s.doctor_id AND a.appointment_time = s.starts_at
+                              AND a.status <> 'DA_HUY') AS booked
+                        FROM dbo.doctor_availability_slots s
+                        WHERE s.doctor_id = ? AND s.starts_at >= ? AND s.starts_at < ? AND s.starts_at > ?
+                        ORDER BY s.starts_at
+                        """.trimIndent()
+                    ).use { statement ->
+                        statement.setLong(1, doctorId)
+                        statement.setTimestamp(2, Timestamp.valueOf(date.atStartOfDay()))
+                        statement.setTimestamp(3, Timestamp.valueOf(date.plusDays(1).atStartOfDay()))
+                        statement.setTimestamp(4, Timestamp.valueOf(clinicNow()))
+                        statement.executeQuery().use { result -> buildList { while (result.next()) add(result.availability()) } }
+                    }
+                }
+                call.respond(AvailabilityResponse(data, clinicZone().id))
+            }
+            post("/doctors/me/availability") {
+                if (!call.requireRole("DOCTOR")) return@post
+                val request = call.receive<AvailabilityRequest>()
+                val starts: LocalDateTime
+                val ends: LocalDateTime
+                try {
+                    starts = LocalDateTime.parse(request.startsAt)
+                    ends = LocalDateTime.parse(request.endsAt)
+                } catch (_: DateTimeParseException) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid availability time"))
+                    return@post
+                }
+                if (starts <= clinicNow() || ends <= starts || starts.toLocalDate() != ends.toLocalDate() ||
+                    starts.second != 0 || starts.nano != 0 || ends.second != 0 || ends.nano != 0 ||
+                    request.capacity !in 1..100 ||
+                    clinicZone().rules.getValidOffsets(starts).size != 1 ||
+                    clinicZone().rules.getValidOffsets(ends).size != 1 ||
+                    clinicZone().rules.getValidOffsets(starts).single() != clinicZone().rules.getValidOffsets(ends).single()
+                ) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid availability interval or capacity"))
+                    return@post
+                }
+                val data = database.transaction { connection ->
+                    connection.lockAvailability()
+                    if (starts <= clinicNow()) return@transaction null
+                    val doctorId = doctorIdForAccount(connection, call.accountId()) ?: return@transaction null
+                    val overlap = connection.prepareStatement(
+                        "SELECT COUNT(*) FROM dbo.doctor_availability_slots WHERE doctor_id = ? AND starts_at < ? AND ends_at > ?"
+                    ).use { statement ->
+                        statement.setLong(1, doctorId)
+                        statement.setTimestamp(2, Timestamp.valueOf(ends))
+                        statement.setTimestamp(3, Timestamp.valueOf(starts))
+                        statement.executeQuery().use { result -> result.next(); result.getInt(1) > 0 }
+                    }
+                    if (overlap) return@transaction null
+                    val existing = connection.prepareStatement(
+                        """
+                        SELECT appointment_time FROM dbo.appointments
+                        WHERE doctor_id = ? AND appointment_time >= ? AND appointment_time < ? AND status <> 'DA_HUY'
+                        """.trimIndent()
+                    ).use { statement ->
+                        statement.setLong(1, doctorId)
+                        statement.setTimestamp(2, Timestamp.valueOf(starts))
+                        statement.setTimestamp(3, Timestamp.valueOf(ends))
+                        statement.executeQuery().use { result ->
+                            buildList { while (result.next()) add(result.getTimestamp(1).toLocalDateTime()) }
+                        }
+                    }
+                    if (existing.any { it != starts } || existing.size > request.capacity) return@transaction null
+                    val id = connection.generatedId(
+                        "INSERT INTO dbo.doctor_availability_slots (doctor_id, starts_at, ends_at, capacity) VALUES (?, ?, ?, ?)"
+                    ) { statement ->
+                        statement.setLong(1, doctorId)
+                        statement.setTimestamp(2, Timestamp.valueOf(starts))
+                        statement.setTimestamp(3, Timestamp.valueOf(ends))
+                        statement.setInt(4, request.capacity)
+                    }
+                    AvailabilityDto(id, doctorId, starts.toString(), ends.toString(), request.capacity, request.capacity - existing.size)
+                }
+                if (data == null) call.respond(HttpStatusCode.Conflict, ApiError("Availability overlaps existing commitments or doctor profile is missing"))
+                else call.respond(HttpStatusCode.Created, mapOf("data" to data))
+            }
+            delete("/doctors/me/availability/{slotId}") {
+                if (!call.requireRole("DOCTOR")) return@delete
+                val slotId = call.parameters["slotId"]?.toLongOrNull()
+                if (slotId == null || slotId <= 0) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid availability id"))
+                    return@delete
+                }
+                val deleted = database.transaction { connection ->
+                    connection.lockAvailability()
+                    val doctorId = doctorIdForAccount(connection, call.accountId()) ?: return@transaction false
+                    connection.prepareStatement(
+                        """
+                        DELETE FROM dbo.doctor_availability_slots
+                        WHERE id = ? AND doctor_id = ? AND NOT EXISTS (
+                            SELECT 1 FROM dbo.appointments a
+                            WHERE a.doctor_id = dbo.doctor_availability_slots.doctor_id
+                              AND a.appointment_time = dbo.doctor_availability_slots.starts_at
+                              AND a.status <> 'DA_HUY'
+                        )
+                        """.trimIndent()
+                    ).use { statement ->
+                        statement.setLong(1, slotId)
+                        statement.setLong(2, doctorId)
+                        statement.executeUpdate() == 1
+                    }
+                }
+                if (deleted) call.respond(mapOf("data" to mapOf("deleted" to true)))
+                else call.respond(HttpStatusCode.Conflict, ApiError("Availability not found or has appointments"))
             }
             post("/appointments") {
                 if (!call.requireRole("PATIENT")) return@post
                 val request = call.receive<AppointmentRequest>()
+                val appointmentTime = try {
+                    LocalDateTime.parse(request.appointmentTime)
+                } catch (_: DateTimeParseException) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid appointment time"))
+                    return@post
+                }
+                if (request.doctorId <= 0 || appointmentTime <= clinicNow()) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid appointment time or doctor"))
+                    return@post
+                }
                 val data = database.transaction { connection ->
+                    connection.lockAvailability()
+                    if (appointmentTime <= clinicNow()) return@transaction null
                     val patientId = connection.prepareStatement("SELECT id FROM dbo.patients WHERE account_id=?").use { s ->
-                        s.setLong(1, call.accountId()); s.executeQuery().use { r -> if (r.next()) r.getLong(1) else error("Patient profile not found") }
+                        s.setLong(1, call.accountId()); s.executeQuery().use { r -> if (r.next()) r.getLong(1) else null }
+                    } ?: return@transaction null
+                    val slot = connection.prepareStatement(
+                        "SELECT capacity, ends_at FROM dbo.doctor_availability_slots WHERE doctor_id = ? AND starts_at = ?"
+                    ).use { s ->
+                        s.setLong(1, request.doctorId)
+                        s.setTimestamp(2, Timestamp.valueOf(appointmentTime))
+                        s.executeQuery().use { r -> if (r.next()) r.getInt(1) to r.getTimestamp(2).toLocalDateTime() else null }
+                    } ?: return@transaction null
+                    val counts = connection.prepareStatement(
+                        """
+                        SELECT COUNT(*), SUM(CASE WHEN patient_id = ? THEN 1 ELSE 0 END)
+                        FROM dbo.appointments WHERE doctor_id = ? AND appointment_time = ? AND status <> 'DA_HUY'
+                        """.trimIndent()
+                    ).use { s ->
+                        s.setLong(1, patientId)
+                        s.setLong(2, request.doctorId)
+                        s.setTimestamp(3, Timestamp.valueOf(appointmentTime))
+                        s.executeQuery().use { r -> r.next(); r.getInt(1) to r.getInt(2) }
                     }
-                    val code = "APT-${System.currentTimeMillis().toString().takeLast(8)}"
+                    if (counts.first >= slot.first || counts.second > 0) return@transaction null
+                    val duplicate = connection.prepareStatement(
+                        """
+                        SELECT COUNT(*) FROM dbo.appointments a
+                        LEFT JOIN dbo.doctor_availability_slots s
+                          ON s.doctor_id = a.doctor_id AND s.starts_at = a.appointment_time
+                        WHERE a.patient_id = ? AND a.status <> 'DA_HUY'
+                          AND (a.appointment_time = ? OR (s.starts_at < ? AND s.ends_at > ?))
+                        """.trimIndent()
+                    ).use { s ->
+                        s.setLong(1, patientId)
+                        s.setTimestamp(2, Timestamp.valueOf(appointmentTime))
+                        s.setTimestamp(3, Timestamp.valueOf(slot.second))
+                        s.setTimestamp(4, Timestamp.valueOf(appointmentTime))
+                        s.executeQuery().use { r -> r.next(); r.getInt(1) > 0 }
+                    }
+                    if (duplicate) return@transaction null
+                    val code = "APT-${UUID.randomUUID().toString().replace("-", "").take(12)}"
                     val id = connection.generatedId(
                         """
                         INSERT INTO dbo.appointments
@@ -1098,7 +1359,7 @@ fun Application.configureRouting(
                         """.trimIndent()
                     ) { s ->
                         s.setString(1, code); s.setLong(2, patientId); s.setLong(3, request.doctorId)
-                        s.setTimestamp(4, Timestamp.valueOf(LocalDateTime.parse(request.appointmentTime)))
+                        s.setTimestamp(4, Timestamp.valueOf(appointmentTime))
                         s.setString(5, "CHO_KHAM")
                         s.setString(6, request.reason ?: "KhÃ¡m theo yÃªu cáº§u")
                     }
@@ -1106,7 +1367,133 @@ fun Application.configureRouting(
                         s.setLong(1, id); s.executeQuery().use { r -> r.next(); r.appointment() }
                     }
                 }
-                call.respond(HttpStatusCode.Created, mapOf("data" to data))
+                if (data == null) call.respond(HttpStatusCode.Conflict, ApiError("Appointment slot is unavailable or already booked"))
+                else call.respond(HttpStatusCode.Created, mapOf("data" to data))
+            }
+            post("/appointments/{appointmentId}/checkin-qr") {
+                if (!call.requireRole("PATIENT")) return@post
+                val appointmentId = call.parameters["appointmentId"]?.toLongOrNull()
+                if (appointmentId == null || appointmentId <= 0) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid appointment id"))
+                    return@post
+                }
+                val token = UUID.randomUUID().toString().replace("-", "")
+                val updated = database.transaction { connection ->
+                    val now = connection.createStatement().use { statement ->
+                        statement.executeQuery("SELECT CURRENT_TIMESTAMP").use { result ->
+                            result.next()
+                            result.getTimestamp(1).time
+                        }
+                    }
+                    connection.prepareStatement(
+                        """
+                        UPDATE dbo.appointments SET checkin_qr_token = ?, checkin_qr_expires_at = ?
+                        WHERE id = ? AND status IN ('CHO_KHAM', 'DA_XAC_NHAN')
+                          AND patient_id IN (SELECT id FROM dbo.patients WHERE account_id = ?)
+                        """.trimIndent()
+                    ).use { statement ->
+                        statement.setString(1, token)
+                        statement.setTimestamp(2, Timestamp(now + 10 * 60 * 1000L))
+                        statement.setLong(3, appointmentId)
+                        statement.setLong(4, call.accountId())
+                        statement.executeUpdate() == 1
+                    }
+                }
+                if (!updated) {
+                    call.respond(HttpStatusCode.NotFound, ApiError("Appointment is not available for check-in"))
+                } else {
+                    call.respond(mapOf("data" to mapOf("qr_payload" to "MEDCARE-QR|T:$token")))
+                }
+            }
+            post("/appointments/check-in") {
+                if (!call.requireRole("PATIENT", "DOCTOR", "ADMIN")) return@post
+                val payload = call.receive<AppointmentCheckInRequest>().qrPayload.trim()
+                val token = payload.removePrefix("MEDCARE-QR|T:")
+                    .takeIf { it != payload && it.matches(Regex("[0-9a-f]{32}")) }
+                if (token == null) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid check-in QR code"))
+                    return@post
+                }
+                val data = database.transaction { connection ->
+                    connection.lockCheckInQueue()
+                    val doctorId = if (call.role() == "DOCTOR") {
+                        doctorIdForAccount(connection, call.accountId()) ?: return@transaction null
+                    } else null
+                    val appointmentId = connection.prepareStatement(
+                        """
+                        SELECT a.id, a.patient_id, a.doctor_id, p.account_id
+                        FROM dbo.appointments a JOIN dbo.patients p ON p.id = a.patient_id
+                        WHERE a.checkin_qr_token = ? AND a.checkin_qr_expires_at > CURRENT_TIMESTAMP
+                          AND a.status IN ('CHO_KHAM', 'DA_XAC_NHAN')
+                        """.trimIndent()
+                    ).use { statement ->
+                        statement.setString(1, token)
+                        statement.executeQuery().use { result ->
+                            if (!result.next()) return@transaction null
+                            val owner = result.getLong("account_id")
+                            val allowed = when (call.role()) {
+                                "PATIENT" -> !result.wasNull() && owner == call.accountId()
+                                "DOCTOR" -> result.getLong("doctor_id") == doctorId
+                                "ADMIN" -> true
+                                else -> false
+                            }
+                            if (allowed) result.getLong("id") else null
+                        }
+                    } ?: return@transaction null
+                    val updated = connection.prepareStatement(
+                        """
+                        UPDATE dbo.appointments SET status = 'DA_CHECK_IN', checked_in_at = CURRENT_TIMESTAMP,
+                            queue_number = COALESCE(queue_number, (SELECT COALESCE(MAX(queue_number), 100) + 1 FROM dbo.appointments)),
+                            checkin_qr_token = NULL, checkin_qr_expires_at = NULL
+                        WHERE id = ? AND checkin_qr_token = ? AND checkin_qr_expires_at > CURRENT_TIMESTAMP
+                          AND status IN ('CHO_KHAM', 'DA_XAC_NHAN')
+                        """.trimIndent()
+                    ).use { statement ->
+                        statement.setLong(1, appointmentId)
+                        statement.setString(2, token)
+                        statement.executeUpdate() == 1
+                    }
+                    if (!updated) return@transaction null
+                    connection.prepareStatement("SELECT * FROM dbo.appointments WHERE id = ?").use { statement ->
+                        statement.setLong(1, appointmentId)
+                        statement.executeQuery().use { result -> result.next(); result.appointment() }
+                    }
+                }
+                if (data == null) {
+                    call.respond(HttpStatusCode.NotFound, ApiError("QR code is invalid, expired or unavailable"))
+                } else {
+                    call.respond(mapOf("data" to data))
+                }
+            }
+            put("/appointments/{appointmentId}/cancel") {
+                if (!call.requireRole("PATIENT")) return@put
+                val appointmentId = call.parameters["appointmentId"]?.toLongOrNull()
+                if (appointmentId == null || appointmentId <= 0) {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("Invalid appointment id"))
+                    return@put
+                }
+                val data = database.transaction { connection ->
+                    connection.lockAvailability()
+                    val updated = connection.prepareStatement(
+                        """
+                        UPDATE dbo.appointments
+                        SET status = 'DA_HUY', checkin_qr_token = NULL, checkin_qr_expires_at = NULL
+                        WHERE id = ? AND status IN ('CHO_KHAM', 'DA_XAC_NHAN')
+                          AND patient_id IN (SELECT id FROM dbo.patients WHERE account_id = ?)
+                        """.trimIndent()
+                    ).use { statement ->
+                        statement.setLong(1, appointmentId)
+                        statement.setLong(2, call.accountId())
+                        statement.executeUpdate() == 1
+                    }
+                    if (!updated) return@transaction null
+                    connection.prepareStatement("SELECT * FROM dbo.appointments WHERE id = ?").use { statement ->
+                        statement.setLong(1, appointmentId)
+                        statement.executeQuery().use { result -> result.next(); result.appointment() }
+                    }
+                }
+                if (data == null) call.respond(HttpStatusCode.Conflict, ApiError("Appointment cannot be cancelled"))
+                else call.respond(mapOf("data" to data))
             }
             put("/appointments/{appointmentId}/status") {
                 if (!call.requireRole("DOCTOR", "ADMIN")) return@put
@@ -1118,6 +1505,7 @@ fun Application.configureRouting(
                     return@put
                 }
                 val data = database.transaction { connection ->
+                    if (status == "DA_CHECK_IN") connection.lockCheckInQueue()
                     val doctorId = if (call.role() == "DOCTOR") {
                         doctorIdForAccount(connection, call.accountId())
                             ?: error("Doctor profile not found")

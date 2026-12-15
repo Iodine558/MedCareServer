@@ -50,14 +50,25 @@ Configure the backend using environment variables:
   fallback must not be used on a public server.
 - `MEDCARE_HOST` and `PORT`: the interface and port to bind. The Docker image
   sets `MEDCARE_HOST=0.0.0.0` and uses the hosting provider's `PORT`.
+- `MEDCARE_CLINIC_TIME_ZONE`: IANA time zone for appointment slots; defaults to
+  `Asia/Ho_Chi_Minh`. Configure it to match the clinic before creating slots.
 
 Never put credentials in the repository or use real patient data for the demo.
 The host's free tier may sleep and delay requests.
 
 For PostgreSQL integration tests, seed a disposable PostgreSQL database with
-the script, set `MEDCARE_TEST_POSTGRES_URL`, `MEDCARE_TEST_POSTGRES_USER`, and
+the script and apply `database/availability-postgresql.sql`, then set `MEDCARE_TEST_POSTGRES_URL`, `MEDCARE_TEST_POSTGRES_USER`, and
 `MEDCARE_TEST_POSTGRES_PASSWORD`, and run `./gradlew test`. These tests create
 data in that database and are skipped when the variables are not set.
+
+## Appointment availability
+
+Before deploying the booking API, apply `database/availability-postgresql.sql`
+to the existing PostgreSQL database, or `database/availability-sqlserver.sql`
+for SQL Server. These additive migrations create no slots. A doctor must publish
+real availability before patients can book; the server rejects appointments
+without a matching future slot or when capacity is exhausted. Appointment times
+are clinic-local times in `MEDCARE_CLINIC_TIME_ZONE`.
 
 ## Consultation-result push notifications
 
